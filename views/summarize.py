@@ -26,7 +26,7 @@ st.title("🤖 AI 요약")
 st.caption(f"Gemini(`{MODEL}`)가 논문을 한국어로 쉽게 요약합니다: 한 줄 요약(20자 이내) · 쉬운 설명(중학생 수준) · "
            "현실 적용 · 한계점")
 if not api_key_ok():
-    st.error("GEMINI_API_KEY가 없습니다. `.env.local`에 `GEMINI_API_KEY=...`를 넣고 앱을 다시 실행하세요.")
+    st.error("GEMINI_API_KEY가 없습니다. 내 PC에서는 `.env.local`에 `GEMINI_API_KEY=...`, Streamlit Cloud에서는 Settings → Secrets에 `GEMINI_API_KEY = '...'`를 넣고 앱을 다시 실행하세요.")
     st.stop()
 
 tab_one, tab_batch = st.tabs(["✍️ 한 편 요약", "📚 파일 일괄 요약"])

@@ -35,6 +35,6 @@ page = st.navigation(PAGES)
 st.session_state["in_app"] = True  # 대시보드가 통합 앱 안에서 도는지 알 수 있게
 
 if not api_key_ok():  # 키가 있을 때는 따로 표시하지 않는다
-    st.sidebar.caption("⚠️ GEMINI_API_KEY 없음 — `.env.local`을 확인하세요 (AI 요약에만 필요)")
+    st.sidebar.caption("⚠️ GEMINI_API_KEY 없음 — `.env.local` 또는 Streamlit Cloud의 Secrets를 확인하세요 (AI 요약에만 필요)")
 
 page.run()

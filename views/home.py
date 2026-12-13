@@ -21,7 +21,7 @@ c3.metric("⏳ 요약 대기", f"{status['pending']:,}편",
 if status["crawled"]:
     st.progress(share, text=f"요약 진행률 {share:.0%}")
 if not api_key_ok():
-    st.warning("⚠️ GEMINI_API_KEY가 없어 AI 요약을 쓸 수 없습니다. `.env.local`을 확인하세요.")
+    st.warning("⚠️ GEMINI_API_KEY가 없어 AI 요약을 쓸 수 없습니다. 내 PC에서는 `.env.local`, Streamlit Cloud에서는 Settings → Secrets에 넣으세요.")
 
 # ---------- 최근 논문 ----------
 st.subheader("🆕 최근 논문")
