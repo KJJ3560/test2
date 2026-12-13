@@ -1,0 +1,13 @@
+# 비밀 정보 (Gemini API 키)
+.env
+.env.*
+
+# 가상환경·캐시
+.venv/
+__pycache__/
+*.pyc
+
+# 데이터 파일 (크롤링·요약 결과)
+*.csv
+*.bak
+*.tmp
