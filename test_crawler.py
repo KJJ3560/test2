@@ -9,6 +9,7 @@ import csv
 import os
 import sys
 import tempfile
+from datetime import date
 
 import pandas as pd
 import requests
@@ -16,9 +17,10 @@ from bs4 import BeautifulSoup
 
 import arxiv_crawler
 
-from arxiv_crawler import (DETAIL_COLUMNS, USER_AGENT, Fetcher, clean, collect_arxiv_ids, crawl_papers,
-                           extract_paper_info, fetch_paper_details, papers_to_dataframe, parse_abs_page,
-                           parse_api_entries, parse_list_ids, read_ids_file, save_papers_csv)
+from arxiv_crawler import (DETAIL_COLUMNS, USER_AGENT, Fetcher, build_search_query, clean, collect_arxiv_ids,
+                           crawl_papers, extract_paper_info, fetch_paper_details, papers_to_dataframe,
+                           parse_abs_page, parse_api_entries, parse_list_ids, read_ids_file, save_papers_csv,
+                           search_papers)
 
 LIST_URL = "https://arxiv.org/list/cs.AI/recent"
 ABS_URL = "https://arxiv.org/abs/2301.00001"
@@ -219,6 +221,132 @@ def test_crawl_papers_update():
         arxiv_crawler.fetch_paper_details = original
 
 
+def test_build_search_query():
+    q = build_search_query("LLM agent, tool use", "cs.AI,cs.CL", "2026-12-01", "2026-12-15")
+    assert q == ('((ti:"LLM agent" OR abs:"LLM agent") OR (ti:"tool use" OR abs:"tool use"))'
+                 ' AND (cat:cs.AI OR cat:cs.CL) AND submittedDate:[202612010000 TO 202612152359]'), q
+    assert build_search_query("a, b", match_all=True) == '((ti:"a" OR abs:"a") AND (ti:"b" OR abs:"b"))'
+    assert build_search_query('"diffusion"', ["cs.CV"]) == '(ti:"diffusion" OR abs:"diffusion") AND cat:cs.CV'
+    assert build_search_query("ti:agent AND au:kim") == "(ti:agent AND au:kim)"  # API 검색식은 그대로
+    assert build_search_query(date_from=date(2026, 1, 1)).startswith("submittedDate:[202601010000 TO ")
+    for bad in [dict(), dict(date_from="2026-12-10", date_to="2026-12-01"), dict(date_from="12/01")]:
+        try:
+            build_search_query(**bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"ValueError가 나야 합니다: {bad}")
+
+
+def feed(ids: list[str], total: int) -> str:
+    entries = "".join(f"<entry><id>http://arxiv.org/abs/{i}v1</id><title>T {i}</title></entry>" for i in ids)
+    return ('<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">'
+            f"<opensearch:totalResults>{total}</opensearch:totalResults>{entries}</feed>")
+
+
+class FakeFetcher:
+    """요청 파라미터를 기록하고 미리 정한 응답을 차례로 돌려준다."""
+
+    def __init__(self, responses: list[str]):
+        self.responses, self.calls = list(responses), []
+
+    def get(self, url, params=None, retries=3):
+        self.calls.append(dict(params or {}))
+        return self.responses.pop(0)
+
+
+def test_search_papers():
+    # 페이지 나누기 + 중간의 일시적 빈 페이지는 다시 요청 + 전체 수에 닿으면 멈춤
+    fake = FakeFetcher([feed(["2612.00001", "2612.00002"], 5), feed([], 5),
+                        feed(["2612.00003", "2612.00004"], 5), feed(["2612.00005"], 5)])
+    papers = search_papers("cat:cs.AI", fetcher=fake, page_size=2)
+    assert [p["arxiv_id"] for p in papers] == [f"2612.0000{i}" for i in range(1, 6)], papers
+    assert [c["start"] for c in fake.calls] == [0, 2, 2, 4], fake.calls
+    assert fake.calls[0]["sortBy"] == "submittedDate" and fake.calls[0]["search_query"] == "cat:cs.AI"
+
+    fake = FakeFetcher([feed(["2612.00001", "2612.00002", "2612.00003"], 100)])  # limit에서 멈춤
+    assert len(search_papers("x", limit=3, fetcher=fake)) == 3 and fake.calls[0]["max_results"] == 3
+
+    error = ('<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/api/errors#bad</id>'
+             "<summary>malformed query</summary></entry></feed>")
+    try:
+        search_papers("bad(", fetcher=FakeFetcher([error]))
+        raise AssertionError("검색식 오류는 ValueError여야 합니다")
+    except ValueError as e:
+        assert "malformed query" in str(e)
+
+
+def test_fetch_retries_missing():
+    """API 응답에서 빠진 ID는 작은 묶음으로 한 번 더 조회한다."""
+    fake = FakeFetcher([feed(["2612.00001"], 1), feed(["2612.00002"], 1)])
+    papers = fetch_paper_details(["2612.00001", "2612.00002"], fetcher=fake)
+    assert [p["arxiv_id"] for p in papers] == ["2612.00001", "2612.00002"]
+    assert fake.calls[1]["id_list"] == "2612.00002", fake.calls
+
+
+def test_fetcher_backoff():
+    """429·5xx는 백오프하며 다시 시도하고(Retry-After 우선), 404는 바로 포기한다."""
+    def response(status: int, headers: dict | None = None) -> requests.Response:
+        r = requests.Response()
+        r.status_code, r._content, r.url = status, b"ok", "https://x"
+        r.headers.update(headers or {})
+        return r
+
+    class FakeSession:
+        def __init__(self, statuses):
+            self.queue = list(statuses)
+
+        def get(self, *args, **kwargs):
+            return self.queue.pop(0)
+
+    sleeps = []
+    f = Fetcher(delay=0)
+    f._sleep = sleeps.append
+    f.session = FakeSession([response(503), response(429, {"Retry-After": "7"}), response(200)])
+    assert f.get("https://x") == "ok"
+    assert sleeps == [5, 7], sleeps  # 1차: 기본 5초, 2차: Retry-After
+
+    f.session = FakeSession([response(404), response(200)])
+    try:
+        f.get("https://x")
+        raise AssertionError("404는 바로 예외여야 합니다")
+    except requests.HTTPError:
+        assert len(f.session.queue) == 1  # 다시 시도하지 않음
+
+
+def test_crawl_papers_multi_and_search():
+    """여러 카테고리는 합쳐서 중복 제거, 검색 모드는 상세 조회 없이 저장."""
+    seen_sources, fetched = [], []
+    originals = (arxiv_crawler.collect_arxiv_ids, arxiv_crawler.fetch_paper_details, arxiv_crawler.search_papers)
+    arxiv_crawler.collect_arxiv_ids = lambda src, **kw: seen_sources.append(src) or \
+        {"cs.AI": ["2612.00001", "2612.00002"], "cs.CL": ["2612.00002", "2612.00003"]}[src]
+    arxiv_crawler.fetch_paper_details = lambda ids, **kw: fetched.append(list(ids)) or \
+        [{"arxiv_id": i, "title": i} for i in ids]
+    arxiv_crawler.search_papers = lambda q, **kw: [{"arxiv_id": "2612.00003", "title": "s3"},
+                                                    {"arxiv_id": "2612.00009", "title": "s9"}]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "paper.csv")
+            df, _ = crawl_papers(source="cs.AI, cs.CL", output=out)
+            assert seen_sources == ["cs.AI", "cs.CL"]
+            assert fetched == [["2612.00001", "2612.00002", "2612.00003"]], fetched
+
+            fetched.clear()
+            df, _ = crawl_papers(query="cat:cs.AI", output=out)
+            assert fetched == []  # 검색 결과에 상세 정보가 있어 따로 조회하지 않는다
+            assert df.attrs["new_ids"] == ["2612.00009"]  # 3은 이미 저장됨
+            assert df["arxiv_id"].tolist()[0] == "2612.00009" and len(df) == 4
+    finally:
+        arxiv_crawler.collect_arxiv_ids, arxiv_crawler.fetch_paper_details, arxiv_crawler.search_papers = originals
+
+
+def test_search_live():
+    papers = search_papers(build_search_query("language model", "cs.CL"), limit=5)  # 요청 1번
+    assert len(papers) == 5, papers
+    for p in papers:
+        assert "cs.CL" in p["categories"] and p["title"], p
+        print(f"  {p['arxiv_id']}  {p['published']}  {p['title'][:60]}")
+
+
 def test_fetch_abs_page_live():
     """requests로 논문 상세 페이지(/abs/2301.00001)를 가져와 BeautifulSoup로 제목을 추출한다."""
     # 1) User-Agent 헤더를 설정해 페이지 요청 (요청 1번)
@@ -278,9 +406,11 @@ def test_live():
 
 def main() -> None:
     tests = [test_parse_list_ids, test_parse_api_entries, test_save_papers_csv,
-             test_papers_to_dataframe, test_read_ids_file, test_extract_paper_info, test_crawl_papers_update]
+             test_papers_to_dataframe, test_read_ids_file, test_extract_paper_info, test_crawl_papers_update,
+             test_build_search_query, test_search_papers, test_fetch_retries_missing, test_fetcher_backoff,
+             test_crawl_papers_multi_and_search]
     if "--offline" not in sys.argv:
-        tests += [test_fetch_abs_page_live, test_live, test_crawl_papers_live]
+        tests += [test_fetch_abs_page_live, test_live, test_crawl_papers_live, test_search_live]
 
     failed = 0
     for test in tests:

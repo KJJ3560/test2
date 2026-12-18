@@ -4,6 +4,9 @@
 2. arXiv 공식 API로 논문 상세 정보(제목·저자·초록·날짜·분야 등)를 크롤링해
 3. DataFrame으로 바꿔 CSV로 저장한다. (메인 함수: crawl_papers)
 
+목록 페이지 대신 arXiv API 검색(키워드·카테고리·제출일 범위)으로도 모을 수 있다 (search_papers).
+일시적 오류(429·5xx)는 지수 백오프로 다시 시도하고, API 응답에서 빠진 논문은 한 번 더 조회한다.
+
 목록 페이지는 robots.txt의 Crawl-delay(15초), API는 이용 규칙(3초)에 맞춰 요청 사이에 기다린다.
 
 결과는 기본으로 paper.csv에 저장한다. 파일이 이미 있으면 저장된 arxiv_id는 건너뛰고
@@ -14,6 +17,9 @@
     python arxiv_crawler.py --overwrite                       # paper.csv를 전부 새로 크롤링
     python arxiv_crawler.py -c cs.CL -n 100 -o cl.csv         # cs.CL 최근 논문 100편
     python arxiv_crawler.py -c https://arxiv.org/list/cs.LG/recent -o lg.csv
+    python arxiv_crawler.py -c cs.AI,cs.CL,cs.LG              # 여러 카테고리를 한 번에 (중복은 한 번만)
+    python arxiv_crawler.py -q "LLM agent, tool use" -c cs.AI --from 2026-12-01 -n 300   # 키워드·기간 검색
+    python arxiv_crawler.py -q "ti:transformer AND au:vaswani" --sort relevance        # API 검색식 그대로
     python arxiv_crawler.py --ids 2612.17333,2612.17306       # ID를 직접 지정
     python arxiv_crawler.py --ids-file ids.txt                # ID 파일 (한 줄에 하나)
     python arxiv_crawler.py --info 2301.00001                 # 논문 한 편의 모든 정보를 딕셔너리로 출력
@@ -41,20 +47,35 @@ USER_AGENT = "Educational Crawler (contact: mongol16@naver.com)"
 HEADERS = {"User-Agent": USER_AGENT}
 
 
+MAX_BACKOFF = 120  # 재시도 대기의 상한 (초)
+
+
 class Fetcher:
-    """요청 간격(Crawl-delay)을 지키며 페이지를 가져온다."""
+    """요청 간격(Crawl-delay)을 지키며 페이지를 가져온다.
+
+    429(요청 과다)·5xx·연결 오류는 점점 길게 기다리며(지수 백오프) 다시 시도하고,
+    서버가 Retry-After 헤더를 주면 그 시간만큼 기다린다. 그 밖의 4xx는 바로 포기한다.
+    """
 
     def __init__(self, delay: float = CRAWL_DELAY):
         self.delay = delay
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self._last_request = 0.0
+        self._sleep = time.sleep  # 테스트에서 바꿔 끼울 수 있게
 
-    def get(self, url: str, params: dict | None = None, retries: int = 3) -> str:
+    def _backoff(self, attempt: int, resp: requests.Response | None) -> float:
+        """attempt번째 실패 뒤 기다릴 시간. Retry-After(초)가 있으면 그것을 따른다."""
+        retry_after = resp.headers.get("Retry-After", "") if resp is not None else ""
+        if retry_after.strip().isdigit():
+            return min(float(retry_after), MAX_BACKOFF)
+        return min(max(self.delay, 5) * 2 ** (attempt - 1), MAX_BACKOFF)
+
+    def get(self, url: str, params: dict | None = None, retries: int = 4) -> str:
         for attempt in range(1, retries + 1):
             wait = self.delay - (time.monotonic() - self._last_request)
             if wait > 0:
-                time.sleep(wait)
+                self._sleep(wait)
             self._last_request = time.monotonic()
             try:
                 resp = self.session.get(url, params=params, timeout=30)
@@ -66,6 +87,9 @@ class Fetcher:
                 client_error = status is not None and 400 <= status < 500 and status != 429
                 if attempt == retries or client_error:  # 4xx는 다시 시도해도 같은 결과
                     raise
+                pause = self._backoff(attempt, e.response)
+                print(f"  {pause:.0f}초 기다린 뒤 다시 시도합니다.", file=sys.stderr)
+                self._sleep(pause)
         raise RuntimeError("unreachable")
 
 
@@ -195,10 +219,40 @@ def collect_arxiv_ids(category: str, limit: int | None = None, fetcher: Fetcher 
     return ids[:limit] if limit is not None else ids
 
 
+def split_sources(source: str) -> list[str]:
+    """'cs.AI, cs.CL cs.LG' → ['cs.AI', 'cs.CL', 'cs.LG']. 쉼표·공백으로 구분하고 중복은 뺀다."""
+    return list(dict.fromkeys(s for s in re.split(r"[\s,]+", source.strip()) if s))
+
+
+def collect_from_sources(source: str, limit: int | None = None, fetcher: Fetcher | None = None,
+                         listing: str = "recent") -> list[str]:
+    """여러 카테고리(또는 목록 URL)에서 ID를 모아 중복 없이 합친다.
+
+    source: 'cs.AI' 하나 또는 'cs.AI,cs.CL'처럼 여러 개. limit은 카테고리마다 적용한다.
+    교차 등록(cross-list)된 논문은 여러 목록에 나오지만 한 번만 들어간다.
+    Fetcher를 함께 써서 카테고리가 바뀌어도 요청 간격(15초)을 지킨다.
+    """
+    sources = split_sources(source)
+    if not sources:
+        raise ValueError("카테고리 또는 목록 URL을 입력하세요.")
+    fetcher = fetcher or Fetcher()
+    ids: list[str] = []
+    for src in sources:
+        found = collect_arxiv_ids(src, limit=limit, fetcher=fetcher, listing=listing)
+        if not found:
+            print(f"  {src}: 논문을 찾지 못했습니다. 카테고리 이름을 확인하세요.", file=sys.stderr)
+        elif len(sources) > 1:
+            print(f"  {src}: {len(found):,}개")
+        ids.extend(found)
+    return list(dict.fromkeys(ids))
+
+
 API_URL = "https://export.arxiv.org/api/query"
 API_DELAY = 3       # arXiv API 이용 규칙: 요청 사이 3초
 API_BATCH = 100     # 한 번에 조회할 ID 수
-ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+RETRY_BATCH = 20    # 빠진 ID를 다시 조회할 때의 묶음 크기
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom",
+           "opensearch": "http://a9.com/-/spec/opensearch/1.1/"}
 ENTRY_ID_RE = re.compile(r"/abs/(.+?)(v\d+)?$")
 
 
@@ -240,11 +294,13 @@ def parse_api_entries(xml_text: str) -> dict[str, dict]:
 
 def fetch_paper_details(arxiv_ids: list[str], fetcher: Fetcher | None = None,
                         batch_size: int = API_BATCH,
-                        on_progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+                        on_progress: Callable[[int, int, str], None] | None = None,
+                        retry_missing: bool = True) -> list[dict]:
     """arXiv ID 목록으로 논문 상세 정보(제목, 저자, 초록, 날짜, 분류 등)를 가져온다.
 
     arXiv 공식 API로 batch_size개씩 묶어 조회하므로 상세 페이지를 하나씩 여는 것보다 훨씬 빠르다.
     입력한 ID 순서대로 돌려주며, 찾지 못한 ID는 결과에서 빠진다.
+    retry_missing: 결과에 없는 ID를 작은 묶음으로 한 번 더 조회한다 (일시적 누락 대비).
     on_progress(완료 수, 전체 수, 메시지): 진행 상황을 UI 등에 알릴 때 사용.
     """
     fetcher = fetcher or Fetcher(delay=API_DELAY)
@@ -263,11 +319,147 @@ def fetch_paper_details(arxiv_ids: list[str], fetcher: Fetcher | None = None,
         if on_progress:
             on_progress(done, len(ids), f"상세 정보 수집 중 ({done}/{len(ids)})")
 
+    # API가 일시적으로 일부 항목을 빠뜨리거나 묶음 전체가 실패하는 일이 있어, 빠진 ID만 작은 묶음으로 한 번 더 조회한다
     missing = [i for i in ids if i not in found]
+    if missing and retry_missing:
+        print(f"[상세] 빠진 {len(missing)}편을 다시 조회합니다...")
+        for start in range(0, len(missing), RETRY_BATCH):
+            batch = missing[start:start + RETRY_BATCH]
+            try:
+                xml_text = fetcher.get(API_URL, params={"id_list": ",".join(batch), "max_results": len(batch)})
+                found.update(parse_api_entries(xml_text))
+            except (requests.RequestException, ET.ParseError) as e:
+                print(f"  다시 조회 실패: {e}", file=sys.stderr)
+        missing = [i for i in ids if i not in found]
     if missing:
         print(f"  상세 정보를 찾지 못한 ID {len(missing)}개: {', '.join(missing[:10])}"
               + (" ..." if len(missing) > 10 else ""), file=sys.stderr)
     return [found[i] for i in ids if i in found]
+
+
+# ---------- 키워드·카테고리·기간 검색 (arXiv API search_query) ----------
+
+SEARCH_PAGE = 200     # 검색 한 번에 받을 결과 수
+SEARCH_MAX = 30000    # arXiv API가 한 검색에 돌려주는 결과의 상한
+SORT_OPTIONS = {"submitted": "submittedDate", "updated": "lastUpdatedDate", "relevance": "relevance"}
+# 사용자가 직접 쓴 API 검색식인지 알아보는 표시 (예: 'ti:transformer AND cat:cs.CL')
+RAW_QUERY_RE = re.compile(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all|submittedDate):")
+
+
+def _to_date(value, name: str):
+    """date/datetime 또는 'YYYY-MM-DD' 문자열 → date. 비어 있으면 None."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if hasattr(value, "year"):  # datetime.date
+        return value
+    try:
+        return datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError(f"{name} 날짜는 YYYY-MM-DD 형식이어야 합니다: {value}") from None
+
+
+def build_search_query(keywords: str | list[str] = "", categories: str | list[str] = "",
+                       date_from=None, date_to=None, match_all: bool = False) -> str:
+    """검색 조건을 arXiv API의 search_query 문자열로 만든다.
+
+    keywords:   쉼표로 구분한 키워드·구문 (예: 'LLM agent, tool use'). 제목이나 초록에 나오면 찾는다.
+                'ti:', 'au:', 'cat:' 같은 필드가 들어 있으면 API 검색식으로 보고 그대로 쓴다.
+    categories: 'cs.AI,cs.CL' 또는 리스트. 그중 하나에 속하면 된다.
+    date_from, date_to: 제출일 범위 (date 또는 'YYYY-MM-DD'). 한쪽만 줘도 된다.
+    match_all:  True면 키워드를 모두 포함(AND), False면 하나라도 포함(OR).
+    """
+    parts = []
+
+    if isinstance(keywords, str):
+        raw = keywords.strip()
+        if raw and RAW_QUERY_RE.search(raw):
+            parts.append(f"({raw})")
+            keywords = []
+        else:
+            keywords = raw.split(",")
+    terms = [re.sub(r'["()]', " ", k).strip() for k in keywords]
+    terms = [clean(t) for t in terms if t.strip()]
+    if terms:
+        clauses = [f'(ti:"{t}" OR abs:"{t}")' for t in terms]
+        parts.append(clauses[0] if len(clauses) == 1 else "(" + (" AND " if match_all else " OR ").join(clauses) + ")")
+
+    cats = split_sources(categories) if isinstance(categories, str) else [c.strip() for c in categories if c.strip()]
+    if cats:
+        cat_clause = " OR ".join(f"cat:{c}" for c in cats)
+        parts.append(f"({cat_clause})" if len(cats) > 1 else cat_clause)
+
+    start, end = _to_date(date_from, "시작"), _to_date(date_to, "끝")
+    if start and end and start > end:
+        raise ValueError(f"시작 날짜({start})가 끝 날짜({end})보다 늦습니다.")
+    if start or end:
+        lo = f"{start:%Y%m%d}0000" if start else "199101010000"  # arXiv 시작(1991년)
+        hi = f"{end:%Y%m%d}2359" if end else f"{datetime.now():%Y%m%d}2359"
+        parts.append(f"submittedDate:[{lo} TO {hi}]")
+
+    if not parts:
+        raise ValueError("키워드·카테고리·기간 중 하나 이상을 입력하세요.")
+    return " AND ".join(parts)
+
+
+def parse_search_feed(xml_text: str) -> tuple[list[dict], int]:
+    """검색 결과 Atom XML → (논문 목록(결과 순서 유지), 전체 결과 수).
+
+    검색식이 잘못되면 API가 오류 항목을 돌려주므로 ValueError로 알린다.
+    """
+    root = ET.fromstring(xml_text)
+    for entry in root.findall("atom:entry", ATOM_NS):
+        entry_id = entry.findtext("atom:id", "", ATOM_NS)
+        if "/api/errors" in entry_id:
+            raise ValueError(f"arXiv 검색식 오류: {clean(entry.findtext('atom:summary', '', ATOM_NS))}")
+    total_text = root.findtext("opensearch:totalResults", "0", ATOM_NS).strip()
+    return list(parse_api_entries(xml_text).values()), int(total_text) if total_text.isdigit() else 0
+
+
+def search_papers(query: str, limit: int | None = None, sort: str = "submitted",
+                  fetcher: Fetcher | None = None, page_size: int = SEARCH_PAGE,
+                  on_progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+    """arXiv API로 검색해 논문 상세 정보 목록을 돌려준다 (검색 결과에 상세 정보가 이미 들어 있음).
+
+    query: build_search_query()로 만든 검색식 (또는 API 문법 그대로)
+    limit: 최대 결과 수. None이면 검색 결과 전체 (최대 SEARCH_MAX)
+    sort:  'submitted'(최신 제출순, 기본) · 'updated'(최근 수정순) · 'relevance'(관련도순)
+    """
+    if sort not in SORT_OPTIONS:
+        raise ValueError(f"sort는 {', '.join(SORT_OPTIONS)} 중 하나여야 합니다: {sort}")
+    fetcher = fetcher or Fetcher(delay=API_DELAY)
+    want = min(limit or SEARCH_MAX, SEARCH_MAX)
+    papers: dict[str, dict] = {}
+    start, total, empty_tries = 0, None, 0
+
+    while len(papers) < want:
+        size = min(page_size, want - len(papers))
+        print(f"[검색] {start + 1}번째부터 {size}편 요청 중..." + (f" (전체 {total:,}편)" if total else ""))
+        xml_text = fetcher.get(API_URL, params={
+            "search_query": query, "start": start, "max_results": size,
+            "sortBy": SORT_OPTIONS[sort], "sortOrder": "descending"})
+        page, page_total = parse_search_feed(xml_text)
+        total = page_total if page_total else (total or 0)
+        if not page:
+            # API가 가끔 결과가 남았는데도 빈 페이지를 돌려준다 → 두 번까지 다시 요청
+            if start < total and empty_tries < 2:
+                empty_tries += 1
+                continue
+            break
+        empty_tries = 0
+        for p in page:
+            papers.setdefault(p["arxiv_id"], p)
+        start += len(page)
+        if on_progress:
+            goal = min(want, total) if total else want
+            on_progress(min(len(papers), goal), goal, f"검색 결과 수집 중 ({len(papers)}/{goal})")
+        if total and start >= total:
+            break
+
+    if total is not None:
+        print(f"  검색 결과 전체 {total:,}편 중 {min(len(papers), want):,}편 수집")
+    return list(papers.values())[:want]
 
 
 DETAIL_COLUMNS = ["arxiv_id", "version", "title", "authors", "abstract", "published", "updated",
@@ -323,12 +515,15 @@ def source_name(source: str) -> str:
 
 def crawl_papers(ids: list[str] | None = None, source: str = "cs.AI", limit: int | None = None,
                  output: str | None = None, save: bool = True, update: bool = True,
-                 on_progress: Callable[[int, int, str], None] | None = None) -> tuple[pd.DataFrame, str | None]:
+                 on_progress: Callable[[int, int, str], None] | None = None,
+                 query: str | None = None, sort: str = "submitted") -> tuple[pd.DataFrame, str | None]:
     """수집한 arXiv ID로 논문 상세 정보를 크롤링해 DataFrame으로 만들고 CSV로 저장한다 (메인 함수).
 
-    ids:    크롤링할 arXiv ID 목록. 없으면 source의 목록 페이지에서 먼저 ID를 수집한다
-    source: ids가 없을 때 쓸 카테고리('cs.AI') 또는 목록 URL('https://arxiv.org/list/cs.AI/recent')
-    limit:  목록에서 확인할 최대 논문 수. None이면 전체
+    ids:    크롤링할 arXiv ID 목록. 없으면 query 검색 또는 source의 목록 페이지에서 수집한다
+    query:  arXiv API 검색식 (build_search_query()로 만든다). 주면 source 대신 검색 결과를 모은다
+    sort:   검색 결과 정렬 ('submitted' · 'updated' · 'relevance'), query가 있을 때만 쓴다
+    source: 카테고리('cs.AI'), 여러 카테고리('cs.AI,cs.CL') 또는 목록 URL('https://arxiv.org/list/cs.AI/recent')
+    limit:  확인할 최대 논문 수 (여러 카테고리면 카테고리마다). None이면 전체
     output: CSV 경로. 없으면 arxiv_<카테고리>_details_<날짜시각>.csv
     save:   False면 CSV를 만들지 않고 DataFrame만 돌려준다
     update: True(기본)이고 output 파일이 있으면 중복 방지 모드:
@@ -344,10 +539,17 @@ def crawl_papers(ids: list[str] | None = None, source: str = "cs.AI", limit: int
     if known:
         print(f"[0/3] 기존 파일 {output}: {len(known):,}편 저장되어 있음 → 새 논문만 크롤링")
 
-    if ids is None:
+    searched: list[dict] | None = None
+    if ids is None and query:
+        # 검색 결과에는 상세 정보가 이미 들어 있어 따로 상세 조회를 하지 않는다
+        print(f"[1/3] arXiv 검색: {query}")
+        searched = search_papers(query, limit=limit, sort=sort, on_progress=on_progress)
+        ids = [p["arxiv_id"] for p in searched]
+        name = "search"
+    elif ids is None:
         print(f"[1/3] {source} 목록에서 arXiv ID 수집")
-        ids = collect_arxiv_ids(source, limit=limit)
-        name = source_name(source)
+        ids = collect_from_sources(source, limit=limit)
+        name = "+".join(source_name(s) for s in split_sources(source))
     else:
         ids = list(dict.fromkeys(i.strip() for i in ids if i and i.strip()))[:limit]
         name = "ids"
@@ -359,8 +561,12 @@ def crawl_papers(ids: list[str] | None = None, source: str = "cs.AI", limit: int
         existing.attrs["new_ids"] = []
         return existing, (output if known else None)
 
-    print(f"[2/3] 새 논문 {len(new_ids):,}편 상세 정보 크롤링 (API {API_BATCH}편씩, {API_DELAY}초 간격)")
-    new_df = papers_to_dataframe(fetch_paper_details(new_ids, on_progress=on_progress))
+    if searched is not None:
+        wanted = set(new_ids)
+        new_df = papers_to_dataframe([p for p in searched if p["arxiv_id"] in wanted])
+    else:
+        print(f"[2/3] 새 논문 {len(new_ids):,}편 상세 정보 크롤링 (API {API_BATCH}편씩, {API_DELAY}초 간격)")
+        new_df = papers_to_dataframe(fetch_paper_details(new_ids, on_progress=on_progress))
     added = new_df["arxiv_id"].tolist()
 
     # 새 논문을 위에, 기존 데이터를 아래에. 기존 파일의 추가 열(예: Gemini 요약)은 그대로 두고 새 행은 빈칸
@@ -571,9 +777,19 @@ def read_ids_file(path: str) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="arXiv 논문 ID를 수집하고 상세 정보(제목·저자·초록 등)를 크롤링해 CSV로 저장합니다.")
-    parser.add_argument("-c", "--category", default="cs.AI",
-                        help="카테고리(예: cs.AI, cs.CL) 또는 목록 URL(예: https://arxiv.org/list/cs.AI/recent). 기본값 cs.AI")
-    parser.add_argument("-n", "--limit", type=int, help="가져올 최대 논문 수. 기본값: 목록 전체")
+    parser.add_argument("-c", "--category",
+                        help="카테고리(예: cs.AI, 여러 개는 cs.AI,cs.CL) 또는 목록 URL. 기본값 cs.AI. "
+                             "검색 모드에서는 이 카테고리로 결과를 좁힌다")
+    parser.add_argument("-n", "--limit", type=int,
+                        help="가져올 최대 논문 수 (여러 카테고리면 카테고리마다). 기본값: 목록 전체, 검색은 200")
+    search = parser.add_argument_group("검색 모드 (arXiv API 검색)")
+    search.add_argument("-q", "--query",
+                        help="키워드 (쉼표로 여러 개, 제목·초록에서 찾음) 또는 API 검색식 (예: 'ti:agent AND au:kim')")
+    search.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD", help="제출일 시작")
+    search.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD", help="제출일 끝")
+    search.add_argument("--match-all", action="store_true", help="키워드를 모두 포함한 논문만 (기본: 하나라도 포함)")
+    search.add_argument("--sort", choices=list(SORT_OPTIONS), default="submitted",
+                        help="검색 결과 정렬. 기본값 submitted(최신 제출순)")
     parser.add_argument("--ids", help="크롤링할 ID를 직접 지정 (쉼표 구분, 예: 2612.17333,2612.17306)")
     parser.add_argument("--ids-file", help="크롤링할 ID가 적힌 텍스트 파일 (한 줄에 하나)")
     parser.add_argument("-o", "--output", default="paper.csv",
@@ -596,6 +812,10 @@ def main() -> None:
     if args.ids and args.ids_file:
         parser.error("--ids와 --ids-file은 함께 쓸 수 없습니다.")
 
+    searching = bool(args.query or args.date_from or args.date_to)
+    if searching and (args.ids or args.ids_file):
+        parser.error("검색(-q/--from/--to)과 --ids/--ids-file은 함께 쓸 수 없습니다.")
+
     ids = None
     if args.ids:
         ids = [i for i in re.split(r"[\s,]+", args.ids) if i]
@@ -603,8 +823,14 @@ def main() -> None:
         ids = read_ids_file(args.ids_file)
 
     try:
-        df, path = crawl_papers(ids=ids, source=args.category, limit=args.limit, output=args.output,
-                                update=not args.overwrite)
+        query = None
+        limit = args.limit
+        if searching:
+            query = build_search_query(args.query or "", args.category or "", args.date_from, args.date_to,
+                                       match_all=args.match_all)
+            limit = limit or 200
+        df, path = crawl_papers(ids=ids, source=args.category or "cs.AI", limit=limit, output=args.output,
+                                update=not args.overwrite, query=query, sort=args.sort)
     except ValueError as e:
         parser.error(str(e))
     if df.empty:
